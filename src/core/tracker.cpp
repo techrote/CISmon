@@ -16,6 +16,21 @@ TrackedRun& RunTracker::upsert(const RunSnapshot& snapshot, std::uint64_t nowMs)
     return *existing;
   }
 
+  if (runs_.size() >= maxRuns_) {
+    // Retain active/manual work and unacknowledged failures ahead of old results.
+    const auto priority = [](const TrackedRun& run) {
+      if (run.manualWatch || !isTerminal(run.snapshot.state)) return 2;
+      if (needsAttention(run.snapshot.conclusion) && !run.acknowledged) return 1;
+      return 0;
+    };
+    const auto victim = std::min_element(runs_.begin(), runs_.end(),
+        [&](const TrackedRun& a, const TrackedRun& b) {
+          if (priority(a) != priority(b)) return priority(a) < priority(b);
+          return a.firstSeenMs < b.firstSeenMs;
+        });
+    runs_.erase(victim);
+  }
+
   TrackedRun run;
   run.snapshot = snapshot;
   run.firstSeenMs = nowMs;

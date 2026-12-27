@@ -21,7 +21,7 @@ ConfigStore configStore;
 DeviceConfig config;
 CydDisplay display;
 GitHubApiClient github;
-FileHistoryStore history(64);
+FileHistoryStore history(16);
 cismon::RunTracker tracker;
 std::unique_ptr<cismon::RuntimeAnalyzer> analyzer;
 std::unique_ptr<GitHubActionsSource> actions;
@@ -29,8 +29,10 @@ std::unique_ptr<GitHubActionsSource> actions;
 bool providerReady = false;
 std::uint64_t nextProviderBeginMs = 0;
 std::uint64_t nextRenderMs = 0;
+std::uint64_t lastModelBuildMs = 0;
 std::string selectedRepository;
 std::uint64_t selectedRunId = 0;
+std::uint64_t selectedJobId = 0;
 std::vector<cismon::DashboardItem> currentRows;
 
 std::uint64_t nowEpoch() {
@@ -68,14 +70,20 @@ void updateBeacon(const std::vector<cismon::DashboardItem>& items) {
 
 void render(std::uint64_t nowMs) {
   const auto epoch = nowEpoch();
-  auto allRows = cismon::buildDashboard(tracker, *analyzer, nowMs, epoch, 64);
-  updateBeacon(allRows);
-  currentRows.assign(allRows.begin(), allRows.begin() + std::min<std::size_t>(5, allRows.size()));
+  // Release the previous page model before constructing the next one while TLS
+  // is in flight. Touch is serviced between frames on this same task.
+  if (!lastModelBuildMs || nowMs - lastModelBuildMs >= 1000) {
+    std::vector<cismon::DashboardItem>().swap(currentRows);
+    auto allRows = cismon::buildDashboard(tracker, *analyzer, nowMs, epoch, 64);
+    updateBeacon(allRows);
+    currentRows = cismon::buildJobDashboard(tracker, *analyzer, allRows, epoch, 64);
+    lastModelBuildMs = nowMs;
+  }
 
   if (selectedRunId != 0) {
     const auto* tracked = tracker.find(selectedRepository, selectedRunId);
     if (tracked) {
-      display.drawDetail(*tracked, *analyzer, epoch);
+      display.drawDetail(*tracked, *analyzer, epoch, selectedJobId);
       return;
     }
     selectedRunId = 0;
@@ -98,12 +106,24 @@ void handleTouch() {
       if (action.row >= 0 && static_cast<std::size_t>(action.row) < currentRows.size()) {
         selectedRepository = currentRows[action.row].repository;
         selectedRunId = currentRows[action.row].runId;
+        selectedJobId = currentRows[action.row].jobId;
+        display.resetDetailPage();
+        if (actions) actions->requestDetails(selectedRepository, selectedRunId);
         nextRenderMs = 0;
       }
       break;
     case CydDisplay::ActionType::Back:
       selectedRunId = 0;
+      selectedJobId = 0;
       selectedRepository.clear();
+      nextRenderMs = 0;
+      break;
+    case CydDisplay::ActionType::PreviousPage:
+    case CydDisplay::ActionType::NextPage:
+      display.changePage(action.type == CydDisplay::ActionType::NextPage ? 1 : -1, detail);
+      nextRenderMs = 0;
+      break;
+    case CydDisplay::ActionType::UiChanged:
       nextRenderMs = 0;
       break;
     case CydDisplay::ActionType::Acknowledge:
@@ -116,6 +136,26 @@ void handleTouch() {
       break;
     default:
       break;
+  }
+}
+
+void serviceUi() {
+  static char command[96];
+  static unsigned commandLength = 0;
+  while (Serial.available()) {
+    const char c = Serial.read();
+    if (c == '\n') {
+      command[commandLength] = 0;
+      if (!strncmp(command, "ui surface ", 11)) selectedRunId = selectedJobId = 0;
+      if (display.debugCommand(String(command))) nextRenderMs = 0;
+      commandLength = 0;
+    } else if (c != '\r' && commandLength < sizeof(command) - 1) command[commandLength++] = c;
+  }
+  handleTouch();
+  const auto nowMs = static_cast<std::uint64_t>(millis());
+  if (analyzer && actions && nowMs >= nextRenderMs) {
+    render(nowMs);
+    nextRenderMs = nowMs + (selectedRunId ? 1000 : display.refreshIntervalMs());
   }
 }
 }  // namespace
@@ -139,6 +179,7 @@ void setup() {
   history.begin();
   analyzer = std::make_unique<cismon::RuntimeAnalyzer>(history, 32);
   actions = std::make_unique<GitHubActionsSource>(github, config);
+  github.setServiceCallback(serviceUi);
   providerReady = actions->begin();
   if (!providerReady) nextProviderBeginMs = millis() + 30000ULL;
   delay(250);
@@ -153,11 +194,7 @@ void loop() {
   if (providerReady) actions->tick(nowMs, tracker, history);
 
   tracker.prune(nowMs);
-  handleTouch();
-  if (nowMs >= nextRenderMs) {
-    render(nowMs);
-    nextRenderMs = nowMs + 1000ULL;
-  }
+  serviceUi();
   delay(10);
 }
 

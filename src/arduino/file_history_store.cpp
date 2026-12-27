@@ -4,6 +4,7 @@
 
 #include <LittleFS.h>
 #include <cstdio>
+#include <algorithm>
 
 #include "cismon/analyzer.hpp"
 
@@ -54,7 +55,7 @@ bool FileHistoryStore::begin() {
       retain(sample);
       std::uint64_t identity = static_cast<std::uint64_t>(repoHash);
       identity ^= sample.runId + 0x9e3779b97f4a7c15ULL + (identity << 6) + (identity >> 2);
-      runs_.insert(identity);
+      rememberRun(identity);
     }
   }
   file.close();
@@ -62,9 +63,24 @@ bool FileHistoryStore::begin() {
 }
 
 void FileHistoryStore::retain(const cismon::StageSample& sample) {
+  // The full journal stays on flash; only a bounded working set lives in RAM.
+  if (!byKey_.count(sample.keyHash) && byKey_.size() >= 48) {
+    const auto oldest = std::min_element(byKey_.begin(), byKey_.end(),
+        [](const auto& a, const auto& b) {
+          return a.second.back().completedAtEpoch < b.second.back().completedAtEpoch;
+        });
+    byKey_.erase(oldest);
+  }
   auto& queue = byKey_[sample.keyHash];
+  if (queue.empty()) queue.reserve(perKeyLimit_);
+  if (queue.size() >= perKeyLimit_) queue.erase(queue.begin());
   queue.push_back(sample);
-  while (queue.size() > perKeyLimit_) queue.pop_front();
+}
+
+void FileHistoryStore::rememberRun(std::uint64_t identity) {
+  if (std::find(runs_.begin(), runs_.end(), identity) != runs_.end()) return;
+  if (runs_.size() >= 1024) runs_.erase(runs_.begin());
+  runs_.push_back(identity);
 }
 
 std::vector<cismon::StageSample> FileHistoryStore::samples(std::uint64_t keyHash,
@@ -77,7 +93,8 @@ std::vector<cismon::StageSample> FileHistoryStore::samples(std::uint64_t keyHash
 }
 
 bool FileHistoryStore::hasRun(const std::string& repository, std::uint64_t runId) const {
-  return runs_.count(runIdentity(repository, runId)) != 0;
+  const auto identity = runIdentity(repository, runId);
+  return std::find(runs_.begin(), runs_.end(), identity) != runs_.end();
 }
 
 bool FileHistoryStore::append(std::uint64_t repoHash, const cismon::StageSample& sample) {
@@ -131,7 +148,7 @@ bool FileHistoryStore::recordRun(const cismon::RunSnapshot& run) {
     }
   }
 
-  if (wroteAny) runs_.insert(runIdentity(run.repository, run.runId));
+  if (wroteAny) rememberRun(runIdentity(run.repository, run.runId));
   return wroteAny;
 }
 

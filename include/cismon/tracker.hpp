@@ -19,6 +19,9 @@ struct TrackedRun {
 
 class RunTracker {
  public:
+  explicit RunTracker(std::size_t maxRuns = 64) : maxRuns_(maxRuns ? maxRuns : 1) {
+    runs_.reserve(maxRuns_);
+  }
   TrackedRun& upsert(const RunSnapshot& snapshot, std::uint64_t nowMs);
   TrackedRun* find(const std::string& repository, std::uint64_t runId);
   const TrackedRun* find(const std::string& repository, std::uint64_t runId) const;
@@ -33,6 +36,7 @@ class RunTracker {
   const std::vector<TrackedRun>& all() const { return runs_; }
 
  private:
+  std::size_t maxRuns_;
   std::vector<TrackedRun> runs_;
 };
 
