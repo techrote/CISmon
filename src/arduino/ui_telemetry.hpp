@@ -1,6 +1,8 @@
 #pragma once
 #ifdef ARDUINO
 #include <Arduino.h>
+#include <cstddef>
+#include <cstdint>
 
 struct UiTelemetry {
   char lines[8][40] = {};
