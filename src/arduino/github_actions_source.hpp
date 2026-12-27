@@ -27,11 +27,15 @@ class GitHubActionsSource final : public cismon::ICIProvider {
   std::size_t repositoryCount() const { return repositories_.size(); }
   int rateRemaining() const { return rateRemaining_; }
   String lastError() const { return lastError_; }
+  void requestDetails(const std::string& repository, std::uint64_t runId) {
+    requestedRepository_ = repository;
+    requestedRunId_ = runId;
+  }
 
  private:
   struct RepoState {
     String fullName;
-    String etag;
+    String etags[4];
     std::uint64_t nextPollMs = 0;
     std::uint64_t lastActivityMs = 0;
     std::uint64_t latestUpdatedEpoch = 0;
@@ -51,7 +55,7 @@ class GitHubActionsSource final : public cismon::ICIProvider {
   bool fetchRunDetails(cismon::RunSnapshot run, std::uint64_t nowMs,
                        cismon::RunTracker& tracker, cismon::IHistoryStore& history,
                        bool recordWhenComplete);
-  void queueBackfill(const cismon::RunSnapshot& run);
+  bool queueBackfill(const cismon::RunSnapshot& run);
   void updateRate(const GitHubResponse& response, std::uint64_t nowMs);
 
   static cismon::RunSnapshot parseRun(JsonVariantConst value, const String& repo);
@@ -72,6 +76,8 @@ class GitHubActionsSource final : public cismon::ICIProvider {
   std::uint64_t rateLimitedUntilMs_ = 0;
   int rateRemaining_ = -1;
   String lastError_;
+  std::string requestedRepository_;
+  std::uint64_t requestedRunId_ = 0;
 };
 
 #endif

@@ -28,6 +28,10 @@ jobs:
         run: pip install platformio
       - name: Build ESP32 CYD firmware
         run: pio run -e esp32-cyd
+      - name: Test bounded GitHub JSON parsing
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I.pio/libdeps/esp32-cyd/ArduinoJson/src test/github_json.cpp -o /tmp/cismon-json-tests
+          /tmp/cismon-json-tests
       - name: Upload flash binaries
         uses: actions/upload-artifact@v4
         with:

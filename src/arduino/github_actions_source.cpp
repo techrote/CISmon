@@ -47,31 +47,42 @@ bool GitHubActionsSource::repositoryAllowed(const String& fullName) const {
 }
 
 bool GitHubActionsSource::discoverRepositories() {
-  const auto response = api_.get("/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member");
-  updateRate(response, millis());
-  if (!response.ok()) {
-    lastError_ = "repo discovery HTTP " + String(response.status);
-    return false;
+  // Keep the existing 100-repository discovery window, without buffering it all.
+  constexpr unsigned pageSize = 10;
+  std::vector<RepoState> discovered;
+  for (unsigned page = 1; page <= 10; ++page) {
+    const auto response = api_.get(
+        "/user/repos?per_page=" + String(pageSize) + "&page=" + String(page) +
+        "&sort=pushed&affiliation=owner,collaborator,organization_member",
+        GitHubPayload::Repositories);
+    updateRate(response, millis());
+    if (!response.ok()) {
+      lastError_ = "repo discovery HTTP " + String(response.status);
+      return false;
+    }
+    if (response.jsonError.length()) {
+      lastError_ = "repo JSON: " + response.jsonError;
+      return false;
+    }
+
+    const auto items = response.document.as<JsonArrayConst>();
+    for (JsonVariantConst item : items) {
+      const String fullName = item["full_name"] | "";
+      if (!fullName.length() || !repositoryAllowed(fullName)) continue;
+      discovered.push_back({fullName});
+      if (discovered.size() >= config_.maxRepositories) break;
+    }
+    if (discovered.size() >= config_.maxRepositories || items.size() < pageSize) break;
+    delay(100);
   }
 
-  JsonDocument doc;
-  if (deserializeJson(doc, response.body)) {
-    lastError_ = "repo discovery JSON";
-    return false;
-  }
-
-  repositories_.clear();
-  for (JsonVariantConst item : doc.as<JsonArrayConst>()) {
-    const String fullName = item["full_name"] | "";
-    if (!fullName.length() || !repositoryAllowed(fullName)) continue;
-    repositories_.push_back({fullName});
-    if (repositories_.size() >= config_.maxRepositories) break;
-  }
-
-  if (repositories_.empty()) {
+  if (discovered.empty()) {
     lastError_ = "no matching repositories";
     return false;
   }
+  repositories_.swap(discovered);
+  lastError_ = "";
+  Serial.printf("CISmon: discovered %u repositories\n", static_cast<unsigned>(repositories_.size()));
   return true;
 }
 
@@ -165,73 +176,77 @@ void GitHubActionsSource::updateRate(const GitHubResponse& response, std::uint64
   }
 }
 
-void GitHubActionsSource::queueBackfill(const cismon::RunSnapshot& run) {
+bool GitHubActionsSource::queueBackfill(const cismon::RunSnapshot& run) {
+  // Later repository polls can queue the remainder; don't retain hundreds of
+  // complete RunSnapshots while waiting for low-priority history requests.
   const auto key = detailKey(run);
-  if (queuedBackfill_.insert(key).second) backfill_.push_back({run});
+  if (queuedBackfill_.count(key)) return true;
+  if (backfill_.size() >= 8) return false;
+  queuedBackfill_.insert(key);
+  backfill_.push_back({run});
+  return true;
 }
 
 bool GitHubActionsSource::pollRepository(RepoState& repo, std::uint64_t nowMs,
                                          cismon::RunTracker& tracker,
                                          cismon::IHistoryStore& history) {
-  const String path = "/repos/" + repo.fullName + "/actions/runs?per_page=20";
-  const auto response = api_.get(path, repo.etag);
-  updateRate(response, nowMs);
-  if (response.notModified()) {
-    repo.errors = 0;
-    const auto age = repo.lastActivityMs ? nowMs - repo.lastActivityMs : policy_.warmWindowMs * 10;
-    repo.nextPollMs = nowMs + policy_.nextInterval(repo.hadActive, repo.hadQueued, age, 0);
-    return true;
-  }
-  if (!response.ok()) {
-    ++repo.errors;
-    repo.nextPollMs = nowMs + policy_.nextInterval(false, false, 0, repo.errors);
-    lastError_ = repo.fullName + " runs HTTP " + String(response.status);
-    return false;
-  }
-
-  if (response.etag.length()) repo.etag = response.etag;
-  JsonDocument doc;
-  if (deserializeJson(doc, response.body)) {
-    ++repo.errors;
-    repo.nextPollMs = nowMs + policy_.nextInterval(false, false, 0, repo.errors);
-    lastError_ = repo.fullName + " runs JSON";
-    return false;
-  }
-
-  repo.errors = 0;
-  bool hasActive = false;
-  bool hasQueued = false;
-  std::uint64_t newestUpdated = 0;
+  constexpr unsigned pageSize = 5;
   std::uint8_t backfillQueued = 0;
-
-  for (JsonVariantConst item : doc["workflow_runs"].as<JsonArrayConst>()) {
-    auto run = parseRun(item, repo.fullName);
-    if (run.runId == 0) continue;
-    newestUpdated = std::max(newestUpdated, run.updatedAtEpoch);
-    tracker.upsert(run, nowMs);
-
-    if (run.state == cismon::RunState::InProgress) {
-      hasActive = true;
-      const auto key = detailKey(run);
-      if (!activeDetailNextMs_.count(key)) activeDetailNextMs_[key] = 0;
-    } else if (run.state == cismon::RunState::Queued) {
-      hasQueued = true;
-    } else if (run.state == cismon::RunState::Completed &&
-               backfillQueued < config_.backfillRunsPerRepo &&
-               !history.hasRun(run.repository, run.runId)) {
-      queueBackfill(run);
-      ++backfillQueued;
+  std::uint64_t newestUpdated = repo.latestUpdatedEpoch;
+  for (unsigned page = 0; page < 4; ++page) {
+    const String path = "/repos/" + repo.fullName + "/actions/runs?per_page=" + String(pageSize) +
+                        "&page=" + String(page + 1);
+    const auto response = api_.get(path, GitHubPayload::Runs, repo.etags[page]);
+    updateRate(response, millis());
+    if (response.notModified()) continue;
+    if (!response.ok() || response.jsonError.length()) {
+      ++repo.errors;
+      repo.nextPollMs = millis() + policy_.nextInterval(false, false, 0, repo.errors);
+      lastError_ = response.jsonError.length() ? "runs JSON: " + response.jsonError
+          : repo.fullName + " runs HTTP " + String(response.status);
+      return false;
     }
+    repo.etags[page] = response.etag;
+    const auto items = response.document["workflow_runs"].as<JsonArrayConst>();
+    for (JsonVariantConst item : items) {
+      auto run = parseRun(item, repo.fullName);
+      if (run.runId == 0) continue;
+      newestUpdated = std::max(newestUpdated, run.updatedAtEpoch);
+      tracker.upsert(run, millis());
+      if (run.state == cismon::RunState::InProgress) {
+        const auto key = detailKey(run);
+        if (!activeDetailNextMs_.count(key)) activeDetailNextMs_[key] = 0;
+      } else if (run.state == cismon::RunState::Completed &&
+                 backfillQueued < config_.backfillRunsPerRepo &&
+                 !history.hasRun(run.repository, run.runId)) {
+        if (!queueBackfill(run)) repo.etags[page] = "";
+        ++backfillQueued;
+      }
+    }
+    if (items.size() < pageSize) break;
+    if (rateRemaining_ == 0) break;
   }
-
+  for (auto it = activeDetailNextMs_.begin(); it != activeDetailNextMs_.end();) {
+    const bool retained = std::any_of(tracker.all().begin(), tracker.all().end(),
+        [&](const cismon::TrackedRun& run) { return detailKey(run.snapshot) == it->first; });
+    if (!retained) it = activeDetailNextMs_.erase(it);
+    else ++it;
+  }
+  bool hasActive = false, hasQueued = false;
+  for (const auto& run : tracker.all()) {
+    if (run.snapshot.repository != repo.fullName.c_str()) continue;
+    hasActive |= run.snapshot.state == cismon::RunState::InProgress;
+    hasQueued |= run.snapshot.state == cismon::RunState::Queued;
+  }
   if (repo.latestUpdatedEpoch != newestUpdated) {
     repo.latestUpdatedEpoch = newestUpdated;
     repo.lastActivityMs = nowMs;
   }
   repo.hadActive = hasActive;
   repo.hadQueued = hasQueued;
+  repo.errors = 0;
   const auto age = repo.lastActivityMs ? nowMs - repo.lastActivityMs : policy_.warmWindowMs * 10;
-  repo.nextPollMs = nowMs + policy_.nextInterval(hasActive, hasQueued, age, 0);
+  repo.nextPollMs = millis() + policy_.nextInterval(hasActive, hasQueued, age, 0);
   lastError_ = "";
   return true;
 }
@@ -244,23 +259,23 @@ bool GitHubActionsSource::fetchRunDetails(cismon::RunSnapshot run, std::uint64_t
   snprintf(runId, sizeof(runId), "%llu", static_cast<unsigned long long>(run.runId));
   const String path = "/repos/" + String(run.repository.c_str()) + "/actions/runs/" +
                       String(runId) + "/jobs?per_page=100";
-  const auto response = api_.get(path);
+  const auto response = api_.get(path, GitHubPayload::Jobs);
   updateRate(response, nowMs);
   if (!response.ok()) {
     lastError_ = String(run.repository.c_str()) + " jobs HTTP " + String(response.status);
     return false;
   }
 
-  JsonDocument doc;
-  if (deserializeJson(doc, response.body)) {
-    lastError_ = String(run.repository.c_str()) + " jobs JSON";
+  if (response.jsonError.length()) {
+    lastError_ = "jobs JSON: " + response.jsonError;
     return false;
   }
+  const auto& doc = response.document;
   run.jobs.clear();
   for (JsonVariantConst item : doc["jobs"].as<JsonArrayConst>()) {
     run.jobs.push_back(parseJob(item));
   }
-  tracker.upsert(run, nowMs);
+  if (!recordWhenComplete || tracker.find(run.repository, run.runId)) tracker.upsert(run, nowMs);
   if (recordWhenComplete && run.state == cismon::RunState::Completed) history.recordRun(run);
   return true;
 }
@@ -268,6 +283,16 @@ bool GitHubActionsSource::fetchRunDetails(cismon::RunSnapshot run, std::uint64_t
 void GitHubActionsSource::tick(std::uint64_t nowMs, cismon::RunTracker& tracker,
                                cismon::IHistoryStore& history) {
   if (nowMs < nextRequestAllowedMs_ || nowMs < rateLimitedUntilMs_) return;
+
+  if (requestedRunId_) {
+    const auto id = requestedRunId_;
+    const auto repository = requestedRepository_;
+    requestedRunId_ = 0;
+    if (const auto* tracked = tracker.find(repository, id))
+      fetchRunDetails(tracked->snapshot, nowMs, tracker, history, false);
+    nextRequestAllowedMs_ = millis() + 1000;
+    return;
+  }
 
   // Active runs get first priority so the screen follows long tasks closely.
   for (const auto& tracked : tracker.all()) {

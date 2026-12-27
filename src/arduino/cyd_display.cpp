@@ -23,18 +23,30 @@ constexpr int kLedRed = 4;
 constexpr int kLedGreen = 16;
 constexpr int kLedBlue = 17;
 constexpr int kTouchCs = 33;
-constexpr int kTouchIrq = 36;
 constexpr int kTouchMosi = 32;
 constexpr int kTouchMiso = 39;
 constexpr int kTouchClk = 25;
-constexpr int kHeaderHeight = 28;
-constexpr int kRowHeight = 42;
-constexpr int kScreenWidth = 320;
-constexpr int kScreenHeight = 240;
+constexpr int kScreenWidth = 240;
+constexpr int kScreenHeight = 320;
+constexpr uint16_t rgb565(unsigned r, unsigned g, unsigned b) {
+  return ((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3);
+}
+// A 16-colour ember palette halves the framebuffer RAM needed alongside TLS.
+constexpr uint16_t kPalette[] = {
+  0, rgb565(255,224,192), rgb565(160,128,96), rgb565(255,192,64),
+  rgb565(255,96,0), rgb565(224,64,0), rgb565(64,32,0), rgb565(32,0,0),
+  rgb565(192,160,96), rgb565(48,24,0), rgb565(32,16,0), rgb565(16,0,0),
+  rgb565(160,48,0), rgb565(192,64,0), rgb565(224,128,32), rgb565(255,224,96)
+};
+constexpr uint16_t kCream = 1, kMuted = 2, kGold = 3, kFlame = 4;
+constexpr uint16_t kEmber = 5, kDivider = 6, kErrorBackground = 7, kSoftGold = 8;
+constexpr int kFrameRowBytes = kScreenWidth / 2;
+
+
 }
 
 CydDisplay::CydDisplay()
-    : touchSpi_(VSPI), touch_(kTouchCs, kTouchIrq) {}
+    : frame_(&tft_), touchSpi_(VSPI), touch_(kTouchCs) {}
 
 void CydDisplay::begin() {
   pinMode(kBacklightPin, OUTPUT);
@@ -45,13 +57,46 @@ void CydDisplay::begin() {
   rgb(false, false, false);
 
   tft_.init();
-  tft_.setRotation(1);
+  tft_.setRotation(0);
   tft_.fillScreen(TFT_BLACK);
-  tft_.setTextWrap(false);
+  // Indexed colour keeps the entire flicker-free frame within 37.5 KiB.
+  frame_.setColorDepth(4);
+  frameReady_ = frame_.createSprite(kScreenWidth, kScreenHeight) != nullptr;
+  frame_.createPalette(kPalette, 16);
+  if (!frameReady_) {
+    tft_.setTextColor(kPalette[kCream], TFT_BLACK);
+    tft_.drawString("Display buffer allocation failed", 5, 5, 2);
+    Serial.println("CISmon: display buffer allocation failed");
+  }
+  frame_.setTextWrap(false);
+  loadSettings();
 
   touchSpi_.begin(kTouchClk, kTouchMiso, kTouchMosi, kTouchCs);
   touch_.begin(touchSpi_);
-  touch_.setRotation(1);
+  touch_.setRotation(0);
+}
+
+void CydDisplay::present() {
+  const auto* pixels = static_cast<const std::uint8_t*>(frame_.getPointer());
+  int dirtyStart = -1;
+  for (int y = 0; y < kScreenHeight; ++y) {
+    // Hash the rendered pixels so an idle dashboard performs no SPI writes.
+    std::uint32_t hash = 2166136261U;
+    for (int x = 0; x < kFrameRowBytes; ++x) {
+      hash = (hash ^ pixels[y * kFrameRowBytes + x]) * 16777619U;
+    }
+    const bool changed = !presented_ || hash != rowHashes_[y];
+    rowHashes_[y] = hash;
+    if (changed && dirtyStart < 0) dirtyStart = y;
+    if (!changed && dirtyStart >= 0) {
+      frame_.pushSprite(0, dirtyStart, 0, dirtyStart, kScreenWidth, y - dirtyStart);
+      dirtyStart = -1;
+    }
+  }
+  if (dirtyStart >= 0) {
+    frame_.pushSprite(0, dirtyStart, 0, dirtyStart, kScreenWidth, kScreenHeight - dirtyStart);
+  }
+  presented_ = true;
 }
 
 void CydDisplay::rgb(bool red, bool green, bool blue) {
@@ -69,13 +114,13 @@ void CydDisplay::setBeacon(bool actionRequired, bool suspiciousOrQueued, bool ru
 }
 
 void CydDisplay::showBoot(const String& line1, const String& line2) {
-  tft_.fillScreen(TFT_BLACK);
-  tft_.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft_.setTextSize(2);
-  tft_.drawString("CISmon", 8, 8, 2);
-  tft_.setTextSize(1);
-  tft_.drawString(line1, 8, 52, 2);
-  if (line2.length()) tft_.drawString(line2, 8, 76, 2);
+  if (!frameReady_) return;
+  frame_.fillScreen(TFT_BLACK);
+  header("CISmon");
+  text(line1, 2, 32, kGold);
+  for (unsigned offset = 0; offset < line2.length(); offset += 39)
+    text(line2.substring(offset, offset + 39), 2, 48 + (offset / 39) * 10, kMuted);
+  present();
 }
 
 String CydDisplay::duration(std::uint64_t ms) {
@@ -100,17 +145,15 @@ String CydDisplay::shortRepo(const std::string& repository) {
 }
 
 String CydDisplay::clip(const String& value, std::size_t chars) {
-  if (value.length() <= chars) return value;
-  if (chars < 2) return value.substring(0, chars);
-  return value.substring(0, chars - 1) + "~";
+  return value.substring(0, chars);
 }
 
 uint16_t CydDisplay::attentionColor(cismon::AttentionLevel level) {
   switch (level) {
-    case cismon::AttentionLevel::ActionRequired: return TFT_RED;
-    case cismon::AttentionLevel::Suspicious: return TFT_ORANGE;
-    case cismon::AttentionLevel::Interesting: return TFT_YELLOW;
-    default: return TFT_GREEN;
+    case cismon::AttentionLevel::ActionRequired: return kEmber;
+    case cismon::AttentionLevel::Suspicious: return kFlame;
+    case cismon::AttentionLevel::Interesting: return kGold;
+    default: return kSoftGold;
   }
 }
 
@@ -123,130 +166,5 @@ char CydDisplay::stateGlyph(cismon::RunState state, cismon::Conclusion conclusio
   return '?';
 }
 
-void CydDisplay::drawDashboard(const std::vector<cismon::DashboardItem>& items,
-                               std::size_t repositoryCount, int rateRemaining,
-                               const String& lastError) {
-  tft_.fillScreen(TFT_BLACK);
-  tft_.fillRect(0, 0, kScreenWidth, kHeaderHeight, TFT_DARKGREY);
-  tft_.setTextColor(TFT_WHITE, TFT_DARKGREY);
-  tft_.setTextSize(1);
-  tft_.drawString("CISmon", 5, 5, 2);
-
-  int running = 0, queued = 0, alerts = 0;
-  for (const auto& item : items) {
-    if (item.state == cismon::RunState::InProgress) ++running;
-    if (item.state == cismon::RunState::Queued) ++queued;
-    if (item.attention == cismon::AttentionLevel::ActionRequired) ++alerts;
-  }
-  const String summary = ">" + String(running) + " Q" + String(queued) +
-                         " !" + String(alerts) + " R" + String(repositoryCount) +
-                         (rateRemaining >= 0 ? " API" + String(rateRemaining) : "");
-  tft_.drawRightString(summary, 316, 5, 2);
-
-  for (std::size_t i = 0; i < items.size() && i < 5; ++i) {
-    const auto& item = items[i];
-    const int y = kHeaderHeight + static_cast<int>(i) * kRowHeight;
-    const auto color = attentionColor(item.attention);
-    tft_.drawFastHLine(0, y, kScreenWidth, TFT_DARKGREY);
-    tft_.fillRect(0, y + 1, 4, kRowHeight - 1, color);
-    tft_.setTextColor(color, TFT_BLACK);
-    tft_.drawChar(stateGlyph(item.state, item.conclusion), 8, y + 5, 2);
-    tft_.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft_.drawString(clip(shortRepo(item.repository), 16), 25, y + 3, 2);
-    tft_.drawRightString(duration(item.elapsedMs), 316, y + 3, 2);
-
-    String second = item.stage.empty() ? String(item.workflow.c_str()) : String(item.stage.c_str());
-    if (item.baselineMedianMs > 0 && item.ratio >= 1.15) {
-      second += "  " + String(item.ratio, 1) + "x";
-    } else if (item.estimatedRemainingMs > 0) {
-      second += "  ~" + duration(item.estimatedRemainingMs) + " left";
-    }
-    tft_.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    tft_.drawString(clip(second, 39), 25, y + 22, 1);
-  }
-
-  if (items.empty()) {
-    tft_.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    tft_.drawCentreString("No watched/running work", 160, 92, 2);
-    tft_.drawCentreString("CISmon is still polling", 160, 116, 1);
-  }
-  if (lastError.length()) {
-    tft_.fillRect(0, 228, 320, 12, TFT_MAROON);
-    tft_.setTextColor(TFT_WHITE, TFT_MAROON);
-    tft_.drawString(clip(lastError, 52), 3, 229, 1);
-  }
-}
-
-void CydDisplay::drawDetail(const cismon::TrackedRun& tracked,
-                            const cismon::RuntimeAnalyzer& analyzer,
-                            std::uint64_t nowEpoch) {
-  const auto& run = tracked.snapshot;
-  tft_.fillScreen(TFT_BLACK);
-  tft_.fillRect(0, 0, 320, 28, TFT_DARKGREY);
-  tft_.setTextColor(TFT_WHITE, TFT_DARKGREY);
-  tft_.drawString("<", 5, 5, 2);
-  tft_.drawString(clip(shortRepo(run.repository) + " / " + String(run.workflowName.c_str()), 34), 24, 5, 2);
-
-  auto runAnalysis = analyzer.analyzeRun(run, nowEpoch);
-  tft_.setTextColor(attentionColor(runAnalysis.attention), TFT_BLACK);
-  tft_.drawString(String(stateGlyph(run.state, run.conclusion)) + " " + duration(runAnalysis.elapsedMs), 7, 34, 2);
-  if (runAnalysis.baseline.samples) {
-    const String baseline = "median " + duration(static_cast<std::uint64_t>(runAnalysis.baseline.median)) +
-                            "  " + String(runAnalysis.ratio, 2) + "x  n=" +
-                            String(runAnalysis.baseline.samples);
-    tft_.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    tft_.drawString(baseline, 7, 55, 1);
-  }
-
-  int y = 72;
-  for (const auto& job : run.jobs) {
-    if (y > 200) break;
-    const auto analysis = analyzer.analyzeJob(run, job, nowEpoch);
-    tft_.setTextColor(attentionColor(analysis.attention), TFT_BLACK);
-    tft_.drawChar(stateGlyph(job.state, job.conclusion), 8, y, 1);
-    tft_.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft_.drawString(clip(String(job.name.c_str()), 29), 21, y - 1, 1);
-    tft_.drawRightString(duration(analysis.elapsedMs), 315, y - 1, 1);
-    y += 16;
-    for (const auto& step : job.steps) {
-      if (step.state != cismon::RunState::InProgress || y > 206) continue;
-      const auto sa = analyzer.analyzeStep(run, job, step, nowEpoch);
-      tft_.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-      tft_.drawString("  > " + clip(String(step.name.c_str()), 29), 16, y, 1);
-      tft_.drawRightString(duration(sa.elapsedMs), 315, y, 1);
-      y += 15;
-    }
-  }
-
-  if (cismon::needsAttention(run.conclusion) && !tracked.acknowledged) {
-    tft_.fillRoundRect(238, 210, 77, 25, 4, TFT_RED);
-    tft_.setTextColor(TFT_WHITE, TFT_RED);
-    tft_.drawCentreString("ACK", 276, 215, 2);
-  }
-}
-
-CydDisplay::Action CydDisplay::pollAction(bool detailMode, std::size_t visibleRows,
-                                          bool ackAvailable) {
-  if (!touch_.touched()) return {};
-  const auto now = static_cast<std::uint64_t>(millis());
-  if (now - lastTouchMs_ < 250) return {};
-  const TS_Point point = touch_.getPoint();
-  lastTouchMs_ = now;
-
-  const int x = constrain(map(point.x, CISMON_TOUCH_MIN_X, CISMON_TOUCH_MAX_X, 0, 319), 0, 319);
-  const int y = constrain(map(point.y, CISMON_TOUCH_MIN_Y, CISMON_TOUCH_MAX_Y, 0, 239), 0, 239);
-  if (detailMode) {
-    if (y < kHeaderHeight) return {ActionType::Back, -1};
-    if (ackAvailable && x >= 230 && y >= 205) return {ActionType::Acknowledge, -1};
-    return {};
-  }
-
-  if (y < kHeaderHeight) return {};
-  const int row = (y - kHeaderHeight) / kRowHeight;
-  if (row >= 0 && static_cast<std::size_t>(row) < visibleRows) {
-    return {ActionType::SelectRow, row};
-  }
-  return {};
-}
 
 #endif

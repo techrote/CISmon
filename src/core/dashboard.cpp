@@ -46,6 +46,7 @@ std::vector<DashboardItem> buildDashboard(const RunTracker& tracker,
     DashboardItem item;
     item.repository = run.repository;
     item.workflow = run.workflowName;
+    item.workflowName = run.workflowName;
     item.runId = run.runId;
     item.runNumber = run.runNumber;
     item.state = run.state;
@@ -112,6 +113,58 @@ std::vector<DashboardItem> buildDashboard(const RunTracker& tracker,
   });
   if (result.size() > limit) result.resize(limit);
   return result;
+}
+
+std::vector<DashboardItem> buildJobDashboard(const RunTracker& tracker,
+                                             const RuntimeAnalyzer& analyzer,
+                                             const std::vector<DashboardItem>& runs,
+                                             std::uint64_t nowEpoch,
+                                             std::size_t limit) {
+  std::vector<DashboardItem> tiles;
+  std::size_t tileCount = 0;
+  for (const auto& item : runs) {
+    const auto* tracked = tracker.find(item.repository, item.runId);
+    tileCount += tracked && !tracked->snapshot.jobs.empty() ? tracked->snapshot.jobs.size() : 1;
+  }
+  tiles.reserve(std::min(limit, tileCount));
+  for (const auto& item : runs) {
+    const auto* tracked = tracker.find(item.repository, item.runId);
+    if (!tracked || tracked->snapshot.jobs.empty()) {
+      if (tiles.size() < limit) tiles.push_back(item);
+      continue;
+    }
+    for (const auto& job : tracked->snapshot.jobs) {
+      DashboardItem tile = item;
+      tile.jobId = job.id;
+      tile.workflow = job.name;
+      tile.state = job.state;
+      tile.conclusion = job.conclusion;
+      tile.attention = needsAttention(job.conclusion) ? AttentionLevel::ActionRequired
+                                                    : AttentionLevel::Normal;
+      tile.stage = toString(job.state);
+      tile.baselineMedianMs = 0;
+      tile.estimatedRemainingMs = 0;
+      tile.ratio = 0;
+      if (nowEpoch > 1000000000ULL) {
+        const auto analysis = analyzer.analyzeJob(tracked->snapshot, job, nowEpoch);
+        tile.elapsedMs = analysis.elapsedMs;
+        applyAnalysis(tile, analysis);
+      }
+      for (const auto& step : job.steps) {
+        if (step.state == RunState::InProgress) { tile.stage = step.name; break; }
+      }
+      if (tiles.size() < limit) tiles.push_back(std::move(tile));
+      else {
+        // Keep the most actionable jobs even when many older jobs exist.
+        const auto lowest = std::min_element(tiles.begin(), tiles.end(),
+            [](const auto& a, const auto& b) { return score(a) < score(b); });
+        if (lowest != tiles.end() && score(tile) > score(*lowest)) *lowest = std::move(tile);
+      }
+    }
+  }
+  std::stable_sort(tiles.begin(), tiles.end(),
+      [](const auto& a, const auto& b) { return score(a) > score(b); });
+  return tiles;
 }
 
 }  // namespace cismon

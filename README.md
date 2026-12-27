@@ -8,7 +8,7 @@ The proof of concept polls GitHub Actions directly, remembers active work after 
 
 ## Current PoC
 
-- Targets the common **ESP32-2432S028R / 2.8-inch CYD** in 320x240 landscape mode.
+- Targets the common **ESP32-2432S028R / 2.8-inch CYD** in 240x320 portrait mode, with selectable dense grids and UI surfaces.
 - First-boot captive portal for Wi-Fi, GitHub token, owner/repository filters and history depth.
 - Automatic repository discovery from the authenticated GitHub account.
 - Adaptive repository polling with `ETag` / `If-None-Match` support.
@@ -81,6 +81,26 @@ pio device monitor -b 115200
 ```
 
 The display/touch pinout is configured in `platformio.ini` for the common ESP32-2432S028R. Touch calibration values are compile-time defines there and may need adjustment for a different CYD batch.
+
+The display uses a 37.5 KiB indexed framebuffer, sending only changed rows to the panel. The monitoring views have no title bar; the original **5x7-pixel font** leaves space for a **3x4 grid plus six telemetry lines**, or **3x6 plus two telemetry lines**. The experimental approximately 7pt/9px font remains selectable. The XPT2046 touch controller is polled without relying on its interrupt pin. `TFT_INVERSION_ON` matches the common CYD panel; adjust it if black and white appear reversed on another batch.
+
+The five footer buttons are **previous destination page**, **VIEW**, **INK**, **MENU**, **next destination page**. VIEW cycles Tiles, Terminal, Polygon pile and Walkers. INK opens a palette editor: tap one of 16 named swatches, adjust RGB565 channels, use HUE/GEN for a harmonic palette, RAND for a random hue, or FACT to choose a named Ember/Gold/Moss/Ice preset. GEN, RAND and FACT explain the replacement and require confirmation before changing colours. SAVE/LOAD use eight palette slots; DONE persists the active palette and UNDO restores the colours present when the editor opened. Fur (10–12) and clothing (13–15) have independent base/shadow/highlight entries. Status colours are separate entries. Palette slots and active colours are saved in NVS alongside display settings, independently of Wi-Fi and GitHub credentials.
+
+MENU configures columns (2–4), rows (4–6), telemetry lines, font, filters and sorting. Page two contains **Tile packing** (Static/Compact), **Tile laneways** (Off/Columns/Rows), **Lane assignments** and **Repack tiles now**. Static mode retains each current job's cell even when sorting changes or neighbours disappear; new jobs fill empty cells. Repack explicitly compacts them. Cell occupancy is session state; layout preferences persist. In lane assignments, tap the left side to choose Other/Repo/Workflow/Disabled, and the right side to edit a glob (up to 47 characters). Repo matches `owner/repo`; Workflow matches the parent workflow's name, independently of the job name. Explicit rules are checked first, with first match winning; Other lanes receive unmatched jobs. Jobs overflow onto later pages within their assigned lane, never into a neighbour's lane. Tap a lane heading to edit assignments. In job detail, HOME returns to the surface and ACK acknowledges a failure.
+
+MENU page three also offers normal/180-degree orientation (including touch mapping) and one-line or 1+1-line terminal entries. The second line shows the job�s active step from the existing GitHub snapshot, without extra requests. Truncated strings keep every available character without a replacement marker.
+
+Terminal displays normalized repository/job state with priority, repository or elapsed-time ordering. Its include/exclude filters match repository, job, stage, state and conclusion. A separate regex highlights matching text spans. Patterns use case-insensitive POSIX extended regex (up to 63 characters); the on-device keyboard edits them, and invalid patterns are rejected. The toy surfaces use at most 18 jobs per page: chamfered squares labelled with job names, using SAT collisions/gravity, or state-driven pixel walkers. Both share the same filters, colours, paging and tap-to-detail model; animation is capped near 12 fps and the underlying job model rebuilds once per second.
+
+Walkers are furry, clothed creatures. Running jobs pace/bob; queued jobs wait with a sleepy `z`; success walks to the flag and waves with `+`; failure sits upright with `!`; cancelled/skipped jobs curl up with `-`; unknown state waits with `?`. Motion represents activity, not percentage completion. MENU page three contains the illustrated visual-language key. Fur and clothing are cosmetic; badges/poses carry state so arbitrary colourways remain useful.
+
+The renamed CISmon Mono bitmap font is generated from Cascadia Mono under the SIL OFL; its license is in `third_party/CISmonMono-OFL.txt`. Regenerate it with `python tools/generate_micro_font.py path/to/CascadiaMono.ttf` (Pillow required).
+
+Local USB diagnostics include `ui stats`, `ui regex-test`, `ui surface 0` (0–3), `ui grid 3 6 2`, `ui theme 0` (0–3), `ui menu`, `ui keyboard` and `ui dump`. These preview commands do not persist changes. `ui dump` streams the actual 4-bit framebuffer and palette over serial, briefly pausing UI updates during the capture. They do not fetch CI logs or add internet requests.
+
+GitHub responses are parsed directly from the HTTP stream with field filters. Repository discovery reads ten records per page within the first 100 repositories. RAM working sets are bounded to 64 tracked runs, eight queued history requests, 48 timing keys with 16 samples each, and 1,024 remembered run identities. The timing journal remains on flash; an evicted timing key needs fresh observations before estimates are available again.
+
+Workflow runs are fetched in pages of five (up to 20 runs per repository), each with its own ETag. Interrupted GETs are retried once. A dedicated HTTP task keeps touch and display updates responsive throughout TLS handshakes and downloads. A shared transfer budget paces response reads to at most 32 KiB/s (0.262 Mbps), additionally charging 8 KiB per request for headers/handshake overhead. This is an application traffic budget with ample margin below a 5 Mbps bridge budget; exact Wi-Fi on-air limits require AP-side traffic shaping.
 
 Portable analysis/tracking code can be tested without Arduino dependencies:
 
