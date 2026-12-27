@@ -32,6 +32,19 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -I.pio/libdeps/esp32-cyd/ArduinoJson/src test/github_json.cpp -o /tmp/cismon-json-tests
           /tmp/cismon-json-tests
+      - name: Verify packaged app fits its OTA slot
+        run: |
+          python - <<'PY'
+          import pathlib
+          rows = [line.split(",") for line in pathlib.Path("partitions.csv").read_text().splitlines() if line.startswith(("app0,", "app1,"))]
+          if len(rows) != 2:
+              raise SystemExit("Could not identify both OTA app slots")
+          limit = min(int(row[4].strip(), 0) for row in rows)
+          size = pathlib.Path(".pio/build/esp32-cyd/firmware.bin").stat().st_size
+          print(f"Packaged app: {size} bytes; smallest OTA slot: {limit} bytes")
+          if size > limit:
+              raise SystemExit("Packaged app exceeds an OTA slot")
+          PY
       - name: Upload flash binaries
         uses: actions/upload-artifact@v4
         with:

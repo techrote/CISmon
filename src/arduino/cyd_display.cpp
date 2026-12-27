@@ -65,7 +65,7 @@ void CydDisplay::begin() {
   frame_.createPalette(kPalette, 16);
   if (!frameReady_) {
     tft_.setTextColor(kPalette[kCream], TFT_BLACK);
-    tft_.drawString("Display buffer allocation failed", 5, 5, 2);
+    tft_.drawString("Display buffer allocation failed", 5, 5, 1);
     Serial.println("CISmon: display buffer allocation failed");
   }
   frame_.setTextWrap(false);
